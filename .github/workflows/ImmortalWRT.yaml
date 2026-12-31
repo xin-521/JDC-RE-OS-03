@@ -25,12 +25,12 @@ on:
 env:
   # ImmortalWrt's current *stable release*, pinned by tag.  The openwrt-25.12
   # branch head is the moving SNAPSHOT line (it reports itself as
-  # "ImmortalWrt 25.12-SNAPSHOT r0-03ca1c0"); v25.12.2 (2026-09-06, commit
-  # 4fc16f2, kernel 6.12.103) is the released stable, and its
+  # "ImmortalWrt 25.12-SNAPSHOT r0-03ca1c0"); v25.12.3 (2026-12-30, commit
+  # cc895f1, kernel 6.12.122) is the released stable, and its
   # feeds.conf.default pins luci/packages to exact commits.  The ref may be a
   # tag or a branch: check_commits resolves it via /commits/<ref>.
   REMOTE_REPOSITORY: immortalwrt/immortalwrt
-  REMOTE_BRANCH: v25.12.2
+  REMOTE_BRANCH: v25.12.3
   # Deliberately not PATCH_DIR: make imports the job environment, and PATCH_DIR
   # is an OpenWrt make variable (quilt.mk) every package/tool resolves its
   # patches/ through. Exporting it strips tools/ninja of its own patch and the
@@ -295,9 +295,9 @@ jobs:
           #      backport (>= 6.12.111) -> upstream's own fixed combination.
           # The backport (upstream e0a77b1ed9) first appears in stable 6.12.111:
           # verified against the 6.12.109/.110/.111/.112/.113/.116 driver, so
-          # 6.12.103 (this tag) still has neither force mode nor a conflict.
-          # v25.12.2 is in state (a)-without-force-mode; the branch head was in
-          # state (b).  Any other combination must stop.
+          # 6.12.103 had neither force mode nor a conflict.
+          # v25.12.3 is in state (b): kernel 6.12.122, 0751 already dropped and
+          # the force-mode backport present.  Any other combination must stop.
           QCA8K_AN=target/linux/qualcommax/patches-6.12/0751-net-dsa-qca8k-always-enable-SGMII-auto-negotiation.patch
           QCA8K_FM=target/linux/qualcommax/patches-6.12/0799-net-dsa-qca8k-do-not-use-SGMII-PAD-force-mode-on-qca8337.patch
           # Upstream writes this as either ".103"/".116" (OpenWrt/ImmortalWrt) or
@@ -439,7 +439,7 @@ jobs:
             ## 📦 ImmortalWrt Automated Build Release
 
             **Build Date:** ${{ env.RELEASE_DATE }} ${{ env.RELEASE_TIME }}
-            **Base:** [${{ env.REMOTE_REPOSITORY }}](https://github.com/${{ env.REMOTE_REPOSITORY }}) `${{ env.REMOTE_BRANCH }}` -- ImmortalWrt 25.12.2 stable release (kernel 6.12, not the 25.12-SNAPSHOT branch head), device-only patch series
+            **Base:** [${{ env.REMOTE_REPOSITORY }}](https://github.com/${{ env.REMOTE_REPOSITORY }}) `${{ env.REMOTE_BRANCH }}` -- ImmortalWrt 25.12.3 stable release (kernel 6.12, not the 25.12-SNAPSHOT branch head), device-only patch series
 
             ### 🔄 Main Repository
             **Repository:** [${{ env.REMOTE_REPOSITORY }}](https://github.com/${{ env.REMOTE_REPOSITORY }})
