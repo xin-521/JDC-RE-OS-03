@@ -50,6 +50,13 @@ EXPECT = {
         repository='immortalwrt/immortalwrt', branch='v25.12.3',
         patch_dir='patches-immortalwrt/', config='re-cs-03-immortalwrt.config',
         seed='re-cs-03-immortalwrt.config', release_prefix='immortalwrt-25.12'),
+    'NSS.yaml': dict(
+        repository='kuncy7/openwrt-nss-edma', branch='c3po-tag-8021q',
+        patch_dir='patches-nss/', config='re-cs-03-nss.config',
+        seed='re-cs-03-nss.config', release_prefix='nss-edma-25.12',
+        # nss-main / kernel 6.18 NSS edma line: no qca8k 0751/0799 dance, and
+        # the NSS kmod packages come from the kuncy7/nss-packages feed.
+        nss=True, feed_kmods=('kmod-qca-nss-', 'kmod-qca-mcs', 'kmod-qca-nss-dp')),
 }
 MAKE_VARS = ('PATCH_DIR', 'HOST_PATCH_DIR', 'FILES_DIR', 'HOST_FILES_DIR', 'TOPDIR',
              'BUILD_DIR', 'STAGING_DIR', 'PKG_BUILD_DIR', 'KERNEL_PATCHVER')
@@ -175,7 +182,7 @@ def main():
         note(want in qol_txt, 'QoL has %s' % want)
 
     print('[7] no qcom,dac-preset-short-cable in either series')
-    for d in ('patches-stable', 'patches-fanchmwrt', 'patches-immortalwrt'):
+    for d in ('patches-stable', 'patches-fanchmwrt', 'patches-immortalwrt', 'patches-nss'):
         for f in sorted(os.listdir(d)):
             if not f.endswith('.patch'):
                 continue
@@ -205,7 +212,8 @@ def main():
             # a kmod that is not in package/kernel is always a typo: kmods never
             # come from the luci/packages feeds.  Everything else may simply be
             # feed-only (feeds are not installed in a bare clone).
-            bad_kmods = [s for s in unknown if s.startswith('kmod-')]
+            feed_kmods = tuple(exp.get('feed_kmods', ()))
+            bad_kmods = [s for s in unknown if s.startswith('kmod-') and not s.startswith(feed_kmods)]
             note(not bad_kmods, '%s: every kmod symbol exists in-tree (bad=%s)'
                  % (exp['seed'], bad_kmods or 'none'))
             feed_only = [s for s in unknown if not s.startswith('kmod-')]
@@ -257,6 +265,8 @@ def main():
     # already dropped 0751 (force-mode-only wiring), the other two still ship
     # it and therefore need the 0799 strip once the kernel passes 6.12.100.
     for wf in EXPECT:
+        if EXPECT[wf].get('nss'):
+            continue
         note('0751-net-dsa-qca8k-always-enable-SGMII-auto-negotiation.patch'
              in docs[wf][1],
              '%s verify inspects 0751 (SGMII AN workaround)' % wf)
@@ -272,8 +282,9 @@ def main():
     # the caldata file: the wrong placement silently kills 5GHz.
     for wf in EXPECT:
         raw = docs[wf][1]
-        note(bool(re.search(r'KVER="6\.12\$\{?KVER\}?"', raw)),
-             '%s normalises the leading-dot kernel version' % wf)
+        if not EXPECT[wf].get('nss'):
+            note(bool(re.search(r'KVER="6\.12\$\{?KVER\}?"', raw)),
+                 '%s normalises the leading-dot kernel version' % wf)
         note('cal-ahb-b00a040' in raw and "echo \"  ok QCN6122 cal handler has the jdcloud branch\"" in raw,
              '%s asserts the jdcloud branch in the QCN6122 case' % wf)
 
@@ -295,6 +306,34 @@ def main():
          'ImmortalWRT.yaml resolves its tag ref via /commits/<ref>')
     note('a[3]>=111' in iraw,
          'ImmortalWRT.yaml uses the 6.12.111 force-mode threshold')
+
+    print('[13] NSS edma line (kuncy7/openwrt-nss-edma) invariants')
+    nraw = docs['NSS.yaml'][1]
+    nseed = read_norm(EXPECT['NSS.yaml']['seed'])
+    note('kuncy7/openwrt-nss-edma' in nraw and 'kuncy7/nss-packages' in nraw,
+         'NSS.yaml pins the kuncy7 tree and its NSS feed')
+    note('dsa_port_from_netdev' in nraw,
+         'NSS.yaml asserts the ECM DSA patch (0051/0052) is in the feed')
+    note('nss-tools-dwmac' in nraw and 'PACKAGE_nss-tools-dwmac=y' in nraw,
+         'NSS.yaml requires nss-tools-dwmac=y (not =m, which never arms the core)')
+    for sym in ('CONFIG_PACKAGE_nss-tools-dwmac=y',
+                'CONFIG_NSS_FIRMWARE_VERSION_12_2=y',
+                'CONFIG_NSS_MEM_PROFILE_MEDIUM=y',
+                'CONFIG_ATH11K_NSS_SUPPORT=y',
+                'CONFIG_NSS_DRV_WIFIOFFLOAD_ENABLE=y',
+                'CONFIG_PACKAGE_kmod-qca-nss-drv-pppoe=y'):
+        note(re.search(r'(?m)^%s$' % re.escape(sym), nseed) is not None,
+             'NSS seed selects %s' % sym)
+    note('ipq5018-nss.dtsi' in nraw and 'ethernet0 = &gmac0;' in nraw
+         and 'cpu_port=6 ports=0x4e' in nraw,
+         'NSS.yaml asserts the NSS DTS node and RE-CS-03 board wiring')
+    note('*jdcloud*.manifest' in nraw and 'kmod-qca-nss-ecm' in nraw
+         and 'is not in $(basename "$MANIFEST")' in nraw,
+         'NSS.yaml checks the NSS packages in the image manifest')
+    npatch = os.path.join(EXPECT['NSS.yaml']['patch_dir'], 're-cs-03-nss.patch')
+    nptxt = read_norm(npatch) if os.path.isfile(npatch) else ''
+    note('ipq5018-nss.dtsi' in nptxt and 'jdcloud,re-cs-03' in nptxt,
+         'patches-nss carries the NSS DTS include and the board entry')
 
     print()
     if fails:

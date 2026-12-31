@@ -1,0 +1,440 @@
+name: Build OpenWrt NSS edma (qualcommax/ipq50xx, jdcloud re-cs-03)
+
+permissions:
+  contents: write
+  actions: write
+
+# Same reasoning as build.yaml: a run takes ~2-3 h, so a newer push must retire
+# the in-flight run instead of letting it publish a stale release. The group is
+# per workflow so it cannot cancel the other lines.
+concurrency:
+  group: nss-edma-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/NSS.yaml'
+      - 're-cs-03-nss.config'
+      - 'patches-nss/**'
+      - 'files/**'
+  workflow_dispatch:
+
+env:
+  # kuncy7/openwrt-nss-edma is OpenWrt main (kernel 6.18) with Qualcomm NSS
+  # offload on the upstream stmmac/dwmac-ipq5018 ethernet stack: no
+  # qca-nss-dp/qca-ssdk, DSA switch stays, NSS + ECM do the forwarding.
+  # It is NOT ImmortalWrt 25.12 (kernel 6.12), so this is a separate pipeline
+  # (see README.md "Pipelines"); the NSS feed comes from
+  # kuncy7/nss-packages@ipq50xx-rebase via feeds.conf.default.
+  REMOTE_REPOSITORY: kuncy7/openwrt-nss-edma
+  REMOTE_BRANCH: c3po-tag-8021q
+  DEVICE_PATCH_DIR: patches-nss/
+  CONFIG_FILE: re-cs-03-nss.config
+  CUSTOM_FILES_PATH: files/
+  RELEASE_PREFIX: nss-edma-25.12
+  ENV: nss-edma-25.12
+
+jobs:
+  check_commits:
+    name: Check for new commits
+    runs-on: ubuntu-24.04
+    outputs:
+      new_commits: ${{ steps.check_commits.outputs.new_commits }}
+      latest_commit_sha: ${{ steps.check_commits.outputs.latest_commit_sha }}
+    steps:
+      - name: Check for new commits
+        id: check_commits
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # /commits/<ref> accepts a branch, a tag or a sha.
+          latest_sha=$(gh api "repos/${{ env.REMOTE_REPOSITORY }}/commits/${{ env.REMOTE_BRANCH }}" --jq .sha)
+          release_body=$(gh api "repos/${{ github.repository }}/releases/latest" --jq .body 2>/dev/null || echo "")
+
+          new_commits=$([[ "$release_body" == *"$latest_sha"* ]] && echo "false" || echo "true")
+
+          echo "new_commits=$new_commits" >> "$GITHUB_OUTPUT"
+          echo "latest_commit_sha=$latest_sha" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build OpenWrt NSS edma
+    needs: check_commits
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.check_commits.outputs.new_commits == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Install dependencies
+        run: sudo apt update && sudo apt install -y build-essential clang flex bison g++ gawk gcc-multilib g++-multilib gettext git libncurses5-dev libssl-dev python3-setuptools rsync swig unzip zlib1g-dev file wget patch libelf-dev zstd xz-utils
+
+      - name: Checkout remote repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.REMOTE_REPOSITORY }}
+          ref: ${{ env.REMOTE_BRANCH }}
+          fetch-depth: 1
+
+      - name: Show tree info
+        run: |
+          df -hT
+          echo "repo:   ${{ env.REMOTE_REPOSITORY }}@${{ env.REMOTE_BRANCH }}"
+          echo "kernel: $(sed -n 's/^KERNEL_PATCHVER:=//p' target/linux/qualcommax/Makefile)"
+          git log -1 --format='tree tip: %H %ad %s' --date=short | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout current repository
+        uses: actions/checkout@v4
+        with:
+          path: "builder_repo"
+
+      - name: Add custom patches
+        run: |
+          set -euo pipefail
+          df -hT
+          # One series, applied atomically. It was generated against exactly this
+          # tree (kuncy7/openwrt-nss-edma@c3po-tag-8021q) and verified to apply
+          # with no rejects, so any failure here is real upstream drift.
+          shopt -s nullglob
+          applied=0
+          for patch in "builder_repo/${{ env.DEVICE_PATCH_DIR }}"*.patch; do
+            echo "Applying $patch"
+            sha256sum "$patch"
+            git apply --verbose "$patch"
+            applied=$((applied + 1))
+          done
+          [ "$applied" -gt 0 ] || { echo "no patch matched ${{ env.DEVICE_PATCH_DIR }}"; exit 1; }
+          echo "applied $applied patch file(s)" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"
+
+      - name: Update and install feeds
+        run: |
+          df -hT
+          # The tree's feeds.conf.default carries the NSS feed
+          # (kuncy7/nss-packages;ipq50xx-rebase) plus the OpenWrt feeds.
+          grep -q 'kuncy7/nss-packages' feeds.conf.default || { echo "feeds.conf.default has no kuncy7 NSS feed"; exit 1; }
+          grep -q 'ipq50xx-rebase' feeds.conf.default || { echo "NSS feed is not on the ipq50xx-rebase branch"; exit 1; }
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+          # ECM needs 0051/0052 to accelerate traffic through DSA ports: without
+          # dsa_port_from_netdev every TCP flow between a switch port and the
+          # firmware stalls once ECM accelerates it (see README.ipq50xx.md).
+          test -d feeds/nss/qca-nss-ecm || { echo "feeds/nss/qca-nss-ecm missing after feeds update"; exit 1; }
+          grep -rq 'dsa_port_from_netdev' feeds/nss/qca-nss-ecm/patches \
+            || { echo "NSS ECM feed lacks the dsa_port_from_netdev DSA fix (0051/0052)"; exit 1; }
+          echo "  ok NSS feed + ECM DSA patches present"
+          make defconfig -j$(nproc)
+
+      - name: Setup configuration and custom files
+        run: |
+          df -hT
+          # The seed must end with a newline, otherwise `cat` glues its last line
+          # onto the next append and both symbols are silently lost.
+          cat builder_repo/${{ env.CONFIG_FILE }} >> .config
+          echo "" >> .config
+          make defconfig -j$(nproc)
+          make oldconfig
+          mkdir -p ${{ env.CUSTOM_FILES_PATH }}
+          [ -d "builder_repo/${{ env.CUSTOM_FILES_PATH }}" ] && mv builder_repo/${{ env.CUSTOM_FILES_PATH }}* ${{ env.CUSTOM_FILES_PATH }} || true
+
+      - name: Verify configuration and patches applied
+        run: |
+          set -euo pipefail
+          echo "== the job env must not shadow OpenWrt make variables (fatal) =="
+          for v in PATCH_DIR HOST_PATCH_DIR FILES_DIR HOST_FILES_DIR \
+                   TOPDIR BUILD_DIR STAGING_DIR PKG_BUILD_DIR KERNEL_PATCHVER; do
+            if [ -n "$(printenv "$v" || true)" ]; then
+              echo "  $v is exported into the build environment"; exit 1
+            fi
+            printf '  %-16s not exported\n' "$v"
+          done
+
+          echo "== RE-CS-03 device must be selected (fatal) =="
+          grep -qE '^CONFIG_TARGET_qualcommax_ipq50xx_DEVICE_jdcloud_re-cs-03=y' .config \
+            || { echo "  the device symbol is missing -- patch not applied?"; exit 1; }
+          echo "  ok device symbol"
+
+          echo "== every CONFIG_PACKAGE_*=y in the seed must survive make defconfig (fatal) =="
+          miss=0; n=0
+          while read -r sym; do
+            n=$((n + 1))
+            if grep -qE "^${sym}=[ym]$" .config; then continue; fi
+            k="${sym#CONFIG_}"
+            if grep -qE "^config ${k}( |$)" tmp/.config-package.in 2>/dev/null; then
+              why="kconfig knows it but did not select it (missing dep/feed)"
+            else
+              why="NOT in tmp/.config-package.in (scanner never saw the package)"
+            fi
+            echo "  MISSING in .config: $sym  ->  $why"
+            miss=1
+          done < <(grep -oE '^CONFIG_PACKAGE_[A-Za-z0-9._+-]+=y' builder_repo/${{ env.CONFIG_FILE }} | sed 's/=y$//' | sort -u)
+          echo "  checked $n seed CONFIG_PACKAGE_*=y symbols"
+          [ "$miss" = 0 ] || { echo "  ^^^ seed package(s) dropped by kconfig"; exit 1; }
+
+          echo "== the seed's =n lines must also survive make defconfig (fatal) =="
+          nset=0; nn=0
+          while read -r sym; do
+            nn=$((nn + 1))
+            if grep -qE "^${sym}=[ym]$" .config; then
+              echo "  STILL SET in .config: $sym (the seed turned it off)"; nset=1
+            fi
+          done < <(grep -oE '^CONFIG_PACKAGE_[A-Za-z0-9._+-]+=n' builder_repo/${{ env.CONFIG_FILE }} | sed 's/=n$//' | sort -u)
+          echo "  checked $nn seed CONFIG_PACKAGE_*=n symbols"
+          [ "$nset" = 0 ] || { echo "  ^^^ a package the seed disabled came back"; exit 1; }
+
+          echo "== NSS runtime + offload options must be selected (fatal) =="
+          for s in nss-tools-dwmac nss-firmware luci-app-nss kmod-qca-nss-drv-pppoe \
+                   kmod-wireguard wireguard-tools luci-proto-wireguard luci \
+                   dnsmasq-full wpad-openssl kmod-fs-f2fs f2fs-tools ethtool tcpdump; do
+            grep -qE "^CONFIG_PACKAGE_${s}=[ym]$" .config \
+              || { echo "  $s was dropped by make defconfig"; exit 1; }
+            echo "  ok CONFIG_PACKAGE_$s"
+          done
+          # README.ipq50xx.md: =m builds the package but leaves it out of the image.
+          grep -qE '^CONFIG_PACKAGE_nss-tools-dwmac=y$' .config \
+            || { echo "  nss-tools-dwmac must be =y, not =m (nothing arms the NSS core)"; exit 1; }
+          for sym in NSS_FIRMWARE_VERSION_12_2 NSS_MEM_PROFILE_MEDIUM \
+                     NSS_DRV_VLAN_ENABLE NSS_DRV_IPV6_ENABLE NSS_DRV_VIRT_IF_ENABLE \
+                     PACKAGE_MAC80211_NSS_SUPPORT ATH11K_NSS_SUPPORT \
+                     NSS_DRV_WIFIOFFLOAD_ENABLE NSS_DRV_WIFI_EXT_VDEV_ENABLE; do
+            grep -qE "^CONFIG_${sym}=y$" .config \
+              || { echo "  CONFIG_$sym is not set"; exit 1; }
+            echo "  ok CONFIG_$sym"
+          done
+
+          echo "== patch artifacts (fatal) =="
+          for f in \
+            target/linux/qualcommax/dts/ipq5018-re-cs-03.dts \
+            target/linux/qualcommax/ipq50xx/base-files/etc/board.d/02_network \
+            target/linux/qualcommax/ipq50xx/base-files/lib/upgrade/platform.sh \
+            target/linux/qualcommax/ipq50xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata \
+            target/linux/qualcommax/ipq50xx/base-files/etc/hotplug.d/ieee80211/05-wifi-migrate \
+            package/firmware/ipq-wifi/files/board-jdcloud_re-cs-03.ipq5018 \
+            package/firmware/ipq-wifi/files/board-jdcloud_re-cs-03.qcn6122 \
+            package/nss/nss-tools/files/nss-dwmac.defaults ; do
+            [ -f "$f" ] || { echo "  MISSING $f"; exit 1; }
+            echo "  ok $f"
+          done
+          grep -q 'jdcloud,re-cs-03' target/linux/qualcommax/ipq50xx/base-files/lib/upgrade/platform.sh
+          grep -q 'jdcloud,re-cs-03' target/linux/qualcommax/ipq50xx/base-files/etc/board.d/02_network
+          grep -q 'jdcloud,re-cs-03' target/linux/qualcommax/ipq50xx/base-files/etc/hotplug.d/ieee80211/05-wifi-migrate
+          grep -q 'jdcloud_re-cs-03' package/firmware/ipq-wifi/Makefile
+          echo "  ok device wired into platform.sh / 02_network / wifi-migrate / ipq-wifi"
+
+          echo "== DTS uses the NSS/EDMA data path (fatal) =="
+          DTS=target/linux/qualcommax/dts/ipq5018-re-cs-03.dts
+          grep -q '#include "ipq5018-nss.dtsi"' "$DTS" \
+            || { echo "  $DTS has no ipq5018-nss.dtsi: qca-nss-drv never probes"; exit 1; }
+          grep -q 'ethernet0 = &gmac0;' "$DTS" || { echo "  $DTS ethernet0 is not gmac0"; exit 1; }
+          grep -q 'ethernet1 = &gmac1;' "$DTS" || { echo "  $DTS ethernet1 is not gmac1"; exit 1; }
+          grep -q 'switch1: ethernet-switch@11' "$DTS" || { echo "  $DTS lacks the qca8337 switch node"; exit 1; }
+          grep -q 'ethernet = <&gmac1>;' "$DTS" || { echo "  $DTS CPU port is not on gmac1"; exit 1; }
+          echo "  ok DTS: NSS node included, gmac0=wan, gmac1=switch CPU port"
+
+          echo "== NSS board table must carry the validated RE-CS-03 wiring (fatal) =="
+          NSSDEF=package/nss/nss-tools/files/nss-dwmac.defaults
+          grep -q "jdcloud,re-cs-03)" "$NSSDEF" || { echo "  $NSSDEF has no RE-CS-03 entry"; exit 1; }
+          grep -q "fw_mask='0x3'" "$NSSDEF" || { echo "  RE-CS-03 must arm both GMACs (fw_mask=0x3)"; exit 1; }
+          grep -q "extra_ports='0:wan'" "$NSSDEF" || { echo "  RE-CS-03 needs extra_ports='0:wan'"; exit 1; }
+          grep -q 'cpu_port=6 ports=0x4e' "$NSSDEF" \
+            || { echo "  RE-CS-03 switch CPU port must be 6, ports 0x4e"; exit 1; }
+          echo "  ok nss-dwmac.defaults: validated RE-CS-03 switch wiring"
+
+          echo "== device packages registered (fatal) =="
+          grep -qE '^[[:space:]]*config PACKAGE_ipq-wifi-jdcloud_re-cs-03([[:space:]]|$)' tmp/.config-package.in \
+            || { echo "  ipq-wifi-jdcloud_re-cs-03 not registered in tmp/.config-package.in"; exit 1; }
+          echo "  ok ipq-wifi-jdcloud_re-cs-03 registered"
+          grep -q 'caldata_extract_mmc()' package/base-files/files/lib/functions/caldata.sh \
+            || { echo "  caldata_extract_mmc() missing from caldata.sh"; exit 1; }
+          echo "  ok caldata_extract_mmc() available"
+
+          echo "== QCN6122 calibration handler must know this board (fatal) =="
+          CAL=target/linux/qualcommax/ipq50xx/base-files/etc/hotplug.d/firmware/11-ath11k-caldata
+          sed -n '/cal-ahb-b00a040\.wifi\.bin/,/cal-ahb-b00b040\.wifi\.bin/p' "$CAL" \
+            | grep -q 'jdcloud,re-cs-03)' \
+            || { echo "  QCN6122 cal handler has no jdcloud branch: 5GHz will not start"; exit 1; }
+          echo "  ok QCN6122 cal handler has the jdcloud branch"
+
+          echo "== hostname/timezone + root password + QoL defaults (fatal) =="
+          grep -q "hostname='OpenWrt'" package/base-files/files/bin/config_generate
+          grep -q "timezone='CST-8'" package/base-files/files/bin/config_generate
+          grep -q "zonename='Asia/Shanghai'" package/base-files/files/bin/config_generate
+          grep -q 'net.netfilter.nf_conntrack_max=165535' package/base-files/files/etc/sysctl.conf
+          [ -f files/etc/shadow ] || { echo "  MISSING files/etc/shadow"; exit 1; }
+          grep -q '^root:\$6\$' files/etc/shadow || { echo "  files/etc/shadow has no root hash"; exit 1; }
+          echo "  ok hostname=OpenWrt, CST-8/Asia-Shanghai, conntrack max, root password"
+
+          echo "== the wireless daemon must match 999-QOL_config (fatal) =="
+          if grep -qE 'bss_transition|wnm_sleep_mode|proxy_arp' files/etc/uci-defaults/999-QOL_config; then
+            if grep -qE '^CONFIG_PACKAGE_wpad-basic[a-z0-9-]*=[ym]$' .config; then
+              echo "  QoL needs WNM/PROXYARP but a *basic* wpad is selected"; exit 1; fi
+            grep -qE '^CONFIG_PACKAGE_wpad(-openssl|-mbedtls|-wolfssl)?=[ym]$' .config \
+              || { echo "  QoL needs WNM/PROXYARP but no full wpad is in .config"; exit 1; }
+            echo "  ok full wpad selected for WNM/PROXYARP"
+          fi
+          if grep -qE "default_radio[0-9]+\.ocv='1'" files/etc/uci-defaults/999-QOL_config; then
+            if ! grep -qE "default_radio[0-9]+\.ieee80211w='[12]'" files/etc/uci-defaults/999-QOL_config; then
+              echo "  ocv=1 without ieee80211w=1|2: hostapd refuses the BSS"; exit 1; fi
+            echo "  ok ocv paired with PMF"
+          else
+            echo "  ok ocv not enabled"
+          fi
+          if grep -qE "^set wireless\.radio0\.htmode='(HE|VHT)(80|160)'" files/etc/uci-defaults/999-QOL_config; then
+            echo "  radio0 is 2.4GHz but pinned to an 80/160MHz htmode"; exit 1; fi
+          echo "  ok QoL wireless options match the 2.4GHz/5GHz split"
+
+          echo "== LAN must hand out DHCP on 192.168.1.1 (fatal) =="
+          for pair in "network.lan.proto='static'" "network.lan.ipaddr='192.168.1.1'" \
+                      "network.lan.netmask='255.255.255.0'" "dhcp.lan.dhcpv4='server'" \
+                      "dhcp.lan.ignore='0'" "dhcp.lan.start='100'" \
+                      "firewall.@zone[0].input='ACCEPT'"; do
+            grep -qF "set $pair" files/etc/uci-defaults/999-QOL_config \
+              || { echo "  MISSING: set $pair"; exit 1; }
+            echo "  ok set $pair"
+          done
+          grep -qE '^CONFIG_PACKAGE_dnsmasq-full=y' .config \
+            || { echo "  dnsmasq-full not selected: no DHCP server"; exit 1; }
+          echo "  ok dnsmasq-full selected"
+
+          echo "== uboot-envtools must stay quiet on the first boot (fatal) =="
+          ENVF=package/boot/uboot-tools/uboot-envtools/files
+          grep -qF '[ -f /etc/fw_env.config ]' $ENVF/fw_defaults \
+            || { echo "  fw_defaults calls fw_printenv before /etc/fw_env.config exists"; exit 1; }
+          grep -qF 'ubootenv_add_mmc "0:APPSBLENV" "" "0x0" "0x40000" "0x40000" "1"' $ENVF/qualcommax_ipq50xx \
+            || { echo "  APPSBLENV geometry is not envsize == sectorsize * numsec"; exit 1; }
+          echo "  ok fw_env guard and 0x40000/0x40000/1 geometry"
+
+          echo "== eMMC upgrade path (fatal) =="
+          grep -q 'CI_KERNPART="0:HLOS"' target/linux/qualcommax/ipq50xx/base-files/lib/upgrade/platform.sh
+          grep -q 'emmc_do_upgrade' target/linux/qualcommax/ipq50xx/base-files/lib/upgrade/platform.sh
+          echo "  ok eMMC sysupgrade path present"
+          echo "VERIFY OK"
+
+      - name: Use /mnt for more disk space
+        if: always()
+        run: |
+          sudo mkdir -p /mnt/upper /mnt/work && sudo chmod a+w /mnt/upper
+          sudo mount -t overlay -olowerdir=$(pwd),upperdir=/mnt/upper,workdir=/mnt/work overlay $(pwd) && df -hT
+
+      - name: Restore cache from previous build
+        uses: actions/cache@v4
+        if: always()
+        with:
+          key: openwrt-build-${{ env.REMOTE_BRANCH }}-${{ needs.check_commits.outputs.latest_commit_sha }}
+          # Branch-scoped only: a bare key imports another tree's build_dir with
+          # valid .prepared stamps, so make skips Host/Prepare and reuses it.
+          restore-keys: |
+            openwrt-build-${{ env.REMOTE_BRANCH }}-
+          path: |
+            build_dir
+            dl
+            staging_dir
+            tmp
+
+      - name: Clean up old caches
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api repos/${{ github.repository }}/actions/caches --paginate --jq '.actions_caches[0:] | .[] |.key' | while read key; do
+            echo "Removing old cache $key ..."
+            gh api -X DELETE "/repos/${{ github.repository }}/actions/caches?key=$key" 2>/dev/null || true
+          done
+
+      - name: Download packages
+        run: |
+          df -hT
+          ./scripts/feeds update -a
+          make download -j$(nproc)
+
+      - name: Build firmware
+        env:
+          CMAKE_POLICY_VERSION_MINIMUM: 3.5
+        run: |
+          df -hT
+          make check -j$(nproc) FIXUP=1 V=s
+          make -j$(nproc) || make -j1 V=s
+          tar cvzf bin/targets/qualcommax/ipq50xx/snapshots.tar.gz -C bin packages/aarch64_cortex-a53 targets/qualcommax/ipq50xx/packages
+
+      - name: Verify the image exists
+        run: |
+          ls -l bin/targets/qualcommax/ipq50xx/*jdcloud* \
+            || { echo "no jdcloud image was produced"; exit 1; }
+          # The manifest is written by the image build step, so unlike the
+          # .config checks above it proves the packages really made it in.
+          MANIFEST=$(ls bin/targets/qualcommax/ipq50xx/*jdcloud*.manifest)
+          for s in nss-tools-dwmac nss-firmware luci-app-nss \
+                   kmod-qca-nss-drv kmod-qca-nss-ecm kmod-qca-dwmac-nss \
+                   kmod-qca8337-nss kmod-qca-nss-drv-vlan-mgr \
+                   kmod-wireguard wireguard-tools luci-proto-wireguard; do
+            grep -qE "^$s " "$MANIFEST" \
+              || { echo "  $s is not in $(basename "$MANIFEST")"; exit 1; }
+            echo "  ok $s in the image manifest"
+          done
+          ls -l bin/targets/qualcommax/ipq50xx/*jdcloud*sysupgrade* \
+            || { echo "no sysupgrade image was produced"; exit 1; }
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ipq50xx-nss-images
+          path: bin/targets/qualcommax/ipq50xx
+
+      - name: Check disk space usage
+        if: always()
+        run: df -hT
+
+  release:
+    name: Create release
+    needs: [check_commits, build]
+    if: needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: ipq50xx-nss-images
+          path: firmware
+      - name: Set release date with timestamp
+        run: |
+          echo "RELEASE_DATE=$(date +%F)" >> $GITHUB_ENV
+          echo "RELEASE_TIME=$(date +%H-%M-%S)" >> $GITHUB_ENV
+      - name: Publish release
+        uses: softprops/action-gh-release@master
+        with:
+          files: firmware/*
+          tag_name: ${{ env.RELEASE_PREFIX }}-${{ env.RELEASE_DATE }}-${{ env.RELEASE_TIME }}
+          name: 🚀 OpenWrt NSS edma Build Release ${{ env.RELEASE_DATE }} ${{ env.RELEASE_TIME }}
+          body: |
+            ## 📦 OpenWrt NSS edma Automated Build Release
+
+            **Build Date:** ${{ env.RELEASE_DATE }} ${{ env.RELEASE_TIME }}
+            **Base:** [${{ env.REMOTE_REPOSITORY }}](https://github.com/${{ env.REMOTE_REPOSITORY }}) `${{ env.REMOTE_BRANCH }}` -- OpenWrt main (kernel 6.18) with Qualcomm NSS offload on the upstream stmmac/dwmac-ipq5018 stack, device-only patch series
+
+            ### 🔄 Main Repository
+            **Repository:** [${{ env.REMOTE_REPOSITORY }}](https://github.com/${{ env.REMOTE_REPOSITORY }})
+            **Ref:** `${{ env.REMOTE_BRANCH }}`
+            **Commit:** `${{ needs.check_commits.outputs.latest_commit_sha }}`
+
+            ### 📝 Build Information
+            - **Target:** [JDCloud RE-CS-03 后羿/哪吒 IPQ50xx]
+            - **Configuration:** [`${{ env.CONFIG_FILE }}`](${{ env.CONFIG_FILE }})
+            - **Device patch:** [`${{ env.DEVICE_PATCH_DIR }}`](${{ env.DEVICE_PATCH_DIR }})
+            - **NSS:** firmware 12.2-156, ECM + `qca8337-nss` fabric, `nss-tools-dwmac` arming service
+
+            ### 📋 Notes
+            - Automated build triggered by ${{ github.event_name }}
+            - Previous releases are automatically cleaned up (keeping latest 5 + one per week)
+            ---
+            _Generated by GitHub Actions 🤖_
+
+      - name: Clean up old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          df -hT
+          gh api repos/${{ github.repository }}/releases --paginate --jq '.[5:10] | .[] | "\(.id) \(.tag_name)"' | while read id tag; do
+            day=$(echo "$tag" | sed -n 's/.*-[0-9]\{4\}-[0-9]\{2\}-\([0-9]\{2\}\)-.*/\1/p')
+            if [ -n "$day" ] && [ "$day" != "01" ] && [ "$day" != "08" ] && [ "$day" != "15" ] && [ "$day" != "23" ]; then
+              echo "Removing old release $tag ..."
+              gh api -X DELETE "repos/${{ github.repository }}/releases/$id" && gh api -X DELETE "repos/${{ github.repository }}/git/refs/tags/$tag" 2>/dev/null || true
+            fi
+          done

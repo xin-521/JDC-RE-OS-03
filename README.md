@@ -1,44 +1,50 @@
 # JDC-RE-OS-03 — OpenWrt for JDCloud RE-CS-03 (IPQ5018 + QCN6122, eMMC)
 
 Builds a firmware image for the JDCloud RE-CS-03 (AX3000, 后羿/哪吒) on top of
-three upstream OpenWrt trees. Everything device-specific lives in a patch series
+four upstream OpenWrt trees. Everything device-specific lives in a patch series
 plus a *seed* `.config`; the trees themselves are never forked.
 
-## Three pipelines
+## Four pipelines
 
 | workflow | upstream | device patch | seed | trigger |
 |---|---|---|---|---|
 | `.github/workflows/build.yaml` | `openwrt/openwrt@v25.12.5` (vanilla 25.12 stable) | `patches-stable/` | `re-cs-03.config` | push (paths below) + manual |
 | `.github/workflows/Fanchmwrt.yaml` | `fanchmwrt/fanchmwrt@fanchmwrt-25.12.6` (official stable) | `patches-fanchmwrt/` | `re-cs-03-fanchmwrt.config` | manual (`workflow_dispatch`) only |
 | `.github/workflows/ImmortalWRT.yaml` | `immortalwrt/immortalwrt@v25.12.3` (stable release tag) | `patches-immortalwrt/` | `re-cs-03-immortalwrt.config` | push (paths below) + manual |
+| `.github/workflows/NSS.yaml` | `kuncy7/openwrt-nss-edma@c3po-tag-8021q` (OpenWrt main, kernel 6.18, NSS/ECM hardware offload on the upstream stmmac/dwmac-ipq5018 stack) | `patches-nss/` | `re-cs-03-nss.config` | push (paths below) + manual |
 
 Each ends in a GitHub release: tag `stable-YYYY-MM-DD` for build.yaml,
-`fanchmwrt-25.12.6-YYYY-MM-DD-HH-MM-SS` for Fanchmwrt.yaml, and
-`immortalwrt-25.12-YYYY-MM-DD-HH-MM-SS` for ImmortalWRT.yaml. Beyond the newest
-five, each workflow keeps one build per week and deletes the rest — build.yaml
-keeps days 02/09/16/24, the other two keep 01/08/15/23.
+`fanchmwrt-25.12.6-YYYY-MM-DD-HH-MM-SS` for Fanchmwrt.yaml,
+`immortalwrt-25.12-YYYY-MM-DD-HH-MM-SS` for ImmortalWRT.yaml, and
+`nss-edma-25.12-YYYY-MM-DD-HH-MM-SS` for NSS.yaml. Beyond the newest five, each
+workflow keeps one build per week and deletes the rest — build.yaml keeps days
+02/09/16/24, the other three keep 01/08/15/23.
 
 ```sh
 gh workflow run build.yaml --ref main
 gh workflow run Fanchmwrt.yaml --ref main
 gh workflow run ImmortalWRT.yaml --ref main
+gh workflow run NSS.yaml --ref main
 ```
 
 A run is ~2-3 h (cold ~3.5 h) and the release is only published when the build
-job succeeds. build.yaml and ImmortalWRT.yaml cancel an in-flight run when a new
-push lands.
+job succeeds. build.yaml, ImmortalWRT.yaml and NSS.yaml cancel an in-flight run
+when a new push lands.
 
 ## Layout
 
 ```
 .github/workflows/       build.yaml (vanilla 25.12), Fanchmwrt.yaml (official
-                         stable), ImmortalWRT.yaml (ImmortalWrt stable)
+                         stable), ImmortalWRT.yaml (ImmortalWrt stable),
+                         NSS.yaml (OpenWrt main + NSS edma)
 patches-stable/          device patch series for openwrt/openwrt v25.12.5   <-- active
 patches-fanchmwrt/       device patch series for fanchmwrt-25.12.6          <-- active
 patches-immortalwrt/     device patch series for immortalwrt v25.12.3       <-- active
+patches-nss/             device patch series for kuncy7/openwrt-nss-edma    <-- active
 re-cs-03.config          seed for the vanilla 25.12 line
 re-cs-03-fanchmwrt.config seed for the FanchmWrt line
 re-cs-03-immortalwrt.config seed for the ImmortalWrt line
+re-cs-03-nss.config      seed for the NSS edma line
 files/                   overlay copied into the image (rc.local, shadow, sshd
                          hardening, uci-defaults/999-QOL_config: IPv6 + QoL wifi)
 reference/oem/           OEM board.dtb + its text dump + uboot.mbn, the hardware
@@ -48,7 +54,7 @@ WORKLOG.md               dated engineering log, newest decision last
 LICENSES/                OpenWrt license texts carried over with the device patch
 ```
 
-All three series carry the same device payload (11 files): DTS
+The three 25.12/FanchmWrt/ImmortalWrt series carry the same device payload (11 files): DTS
 (`ipq5018-re-cs-03.dts`, ESS model, installed through the
 `DEVICE_DTS_DIR=$(DTS_DIR)/qcom` overlay), the two `ipq-wifi` board blobs
 (`board-jdcloud_re-cs-03.{ipq5018,qcn6122}`, sha256 `72dc2f28…`/`8f1a10c9…`),
@@ -71,6 +77,20 @@ keeps `nf_conntrack_max`. It pins the **stable release tag `v25.12.3`**
 needs no `0799` either. The moving `openwrt-25.12` branch head is the
 `25.12-SNAPSHOT` line (kernel 6.12.122, `0751` already dropped) and is
 deliberately **not** what this pipeline builds.
+
+`patches-nss/` is the hardware-NAT line and cannot share the 6.12 series: it
+is generated against `kuncy7/openwrt-nss-edma@c3po-tag-8021q`, which is OpenWrt
+main on kernel **6.18** (14 files). Its DTS lives in
+`target/linux/qualcommax/dts/ipq5018-re-cs-03.dts` and includes
+`ipq5018-nss.dtsi`; it wires `gmac0` as `wan` and `gmac1` as the QCA8337 CPU
+port, adds the validated `jdcloud,re-cs-03` row to `nss-dwmac.defaults`
+(`fw_mask=0x3`, `extra_ports='0:wan'`, `cpu_port=6 ports=0x4e`) and brings
+its own `config_generate`/`sysctl.conf` timezone+conntrack hunks, uboot-env
+entries, `05-wifi-migrate`, eMMC `platform.sh` and the two `ipq-wifi` blobs.
+The seed selects `nss-tools-dwmac=y` (not `=m` — that never arms the core),
+`nss-firmware` 12.2-156, ECM/PPPoE/Wi-Fi offload and `luci-app-nss`; the
+workflow asserts the feed's ECM DSA patches (`dsa_port_from_netdev`), the NSS
+packages in `.config` and in the image `.manifest`.
 
 ## Invariants the workflows assert (do not "simplify" them away)
 
@@ -107,6 +127,7 @@ deliberately **not** what this pipeline builds.
   where the code it patches does not exist. `kernel-6.12` stores the version as
   `.103`/`.116`, so every workflow must prefix `6.12` before comparing — a bare
   `split(".")` yields an empty major and silently takes the "predates" path.
+  (NSS.yaml is on kernel 6.18 with the NSS/EDMA path and does not use 0751/0799.)
 - **The `jdcloud,re-cs-03` cal branch must sit inside the QCN6122
   `cal-ahb-b00a040.wifi.bin` case** (after `yuncore,ax830`, before `esac`).
   Inserted before `xiaomi,ax6000` it lands in the QCN9074 case instead, the
@@ -114,11 +135,12 @@ deliberately **not** what this pipeline builds.
   never registers — this happened in ImmortalWrt's first revision.
 - Every `CONFIG_PACKAGE_*=y`/`=n` line in a seed is re-asserted after
   `make defconfig`, because kconfig drops unknown symbols silently.
-- The ImmortalWrt image carries WireGuard: `kmod-wireguard` (netsupport.mk,
-  pulls chacha20poly1305/curve25519 + udptunnel4/6), `wireguard-tools` (`wg`
-  plus the netifd proto handler) and `luci-proto-wireguard`. The workflow
-  checks all three in `.config` *and* in the produced `.manifest`, so a feed
-  that drops one cannot ship a silently wireguard-less image.
+- The ImmortalWrt and NSS images carry WireGuard: `kmod-wireguard`
+  (netsupport.mk, pulls chacha20poly1305/curve25519 + udptunnel4/6),
+  `wireguard-tools` (`wg` plus the netifd proto handler) and
+  `luci-proto-wireguard`. Both workflows check all three in `.config` *and* in
+  the produced `.manifest`, so a feed that drops one cannot ship a silently
+  wireguard-less image.
 
 ## Local checks (see `tools/README.md`)
 
@@ -129,6 +151,10 @@ python tools/verify_device_patch.py \
     --repo https://github.com/immortalwrt/immortalwrt --branch v25.12.3 \
     --patch patches-immortalwrt/re-cs-03-immortalwrt-25.12.patch \
     --workdir temp/patchcheck-immortalwrt                   # ImmortalWrt line
+python tools/verify_device_patch.py \
+    --repo https://github.com/kuncy7/openwrt-nss-edma --branch c3po-tag-8021q \
+    --patch patches-nss/re-cs-03-nss.patch \
+    --workdir temp/patchcheck-nss                           # NSS edma line
 python tools/check_workflows.py --tree temp/patchcheck/tree # + seed symbols exist upstream
 python tools/ssh_run.py @tools/router_probe.sh 60           # device readiness, read-only
 python tools/test_sysupgrade.py --yes <image>               # sysupgrade -T, never flashes

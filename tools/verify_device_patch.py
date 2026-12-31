@@ -6,6 +6,9 @@ and "Verify the device and the excluded plugins", but locally.
     python tools/verify_device_patch.py                       # fanchmwrt-25.12.6
     python tools/verify_device_patch.py --branch v25.12.5 \
         --repo https://github.com/openwrt/openwrt --patch patches-stable/re-cs-03-stable-25.12.patch
+    python tools/verify_device_patch.py --branch c3po-tag-8021q \
+        --repo https://github.com/kuncy7/openwrt-nss-edma --patch patches-nss/re-cs-03-nss.patch \
+        --workdir temp/patchcheck-nss    # OpenWrt main + NSS edma line
 
 Checks
   [1] the patch applies to an unmodified tree of --branch (no hunk fallback)
@@ -95,6 +98,13 @@ def resolve_labels(tree, dts):
     include_re = re.compile(r'^\s*#include\s+"([^"]+)"', re.M)
 
     defined, seen, bases = set(), set(), []
+    # include search: the DTS dir, the qcom DTS overlay dirs of both layouts
+    # (25.12 files/arch/.../qcom and main's target/linux/qualcommax/dts)
+    search_dirs = [
+        qcom,
+        os.path.join(tree, 'target/linux/qualcommax/dts'),
+        os.path.join(tree, 'target/linux/qualcommax/files/arch/arm64/boot/dts/qcom'),
+    ]
 
     def walk(path):
         if path in seen or not os.path.exists(path):
@@ -103,7 +113,8 @@ def resolve_labels(tree, dts):
         txt = read(path)
         defined.update(label_def.findall(txt))
         for inc in include_re.findall(txt):
-            for cand in (os.path.join(os.path.dirname(path), inc), os.path.join(qcom, inc)):
+            for cand in [os.path.join(os.path.dirname(path), inc)] + \
+                    [os.path.join(d, inc) for d in search_dirs]:
                 walk(os.path.abspath(cand))
 
     walk(dts)
@@ -113,6 +124,15 @@ def resolve_labels(tree, dts):
                 defined.update(label_add.findall(read(os.path.join(dp, f))))
             except (IOError, UnicodeDecodeError):
                 pass
+    # the tree's own DTSI overlays (ess/nss/qcn6122) define labels outside the
+    # include closure walked above in some layouts; collect them too
+    for d in search_dirs:
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.endswith('.dtsi'):
+                defined.update(label_def.findall(read(os.path.join(d, f))))
+                bases.append(f)
     for f in sorted(os.listdir(BASE_DTSI_DIR)) if os.path.isdir(BASE_DTSI_DIR) else []:
         if f.endswith('.dtsi'):
             defined.update(label_def.findall(read(os.path.join(BASE_DTSI_DIR, f))))
@@ -166,7 +186,8 @@ def main():
     shells = [f for f in files
               if not f.endswith(('.conf', '.config'))
               and (f.endswith('.sh') or '/etc/' in f or f.endswith('qualcommax_ipq50xx')
-                   or '/uboot-envtools/files/' in f)]
+                   or '/uboot-envtools/files/' in f
+                   or f.endswith('nss-dwmac.defaults'))]
     if not shutil.which('sh'):
         note(False, 'no sh on PATH')
     for f in shells:
@@ -183,7 +204,7 @@ def main():
              '%s sha256=%s (want %s...)' % (base, h, EXPECT_BLOBS[base]))
 
     print('[5] DTS labels')
-    dts = [f for f in files if f.endswith('.dts') and '/dts/qcom/' in f]
+    dts = [f for f in files if f.endswith('.dts')]
     for f in dts:
         unresolved, used, bases = resolve_labels(tree, os.path.join(tree, f))
         note(not unresolved or a.allow_unresolved,
